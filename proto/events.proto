@@ -1,0 +1,157 @@
+// =============================================================================
+// events.proto — Defines the structured events that flow through Kafka
+// =============================================================================
+//
+// These messages are what the inference service PUBLISHES to Kafka and what
+// the alert engine and analytics processor CONSUME from Kafka.
+//
+// Why use protobuf for Kafka messages (instead of JSON)?
+//   1. Schema enforcement — consumers know exactly what fields to expect
+//   2. Smaller on the wire — protobuf is 3-10x smaller than JSON
+//   3. Schema evolution — you can add fields without breaking consumers
+//      (new fields get default values in old consumers)
+//   4. Type safety — no more "was that a string or an int?" bugs
+//
+// The tradeoff: Kafka messages aren't human-readable in tools like
+// kafka-console-consumer. You'll want a deserializer for debugging.
+// (Worth it for a portfolio project that shows you know production patterns.)
+
+syntax = "proto3";
+
+package wildwatch.v1;
+
+option go_package = "github.com/yourusername/wildwatch/services/capture/gen/wildwatchv1";
+
+// =============================================================================
+// DETECTION EVENT — emitted per-detection, per-frame
+// =============================================================================
+// This is the raw, granular event. Every time the model detects something
+// in a frame, one of these gets published to the "detections" Kafka topic.
+//
+// Downstream, the analytics service aggregates these into VisitEvents.
+// The alert engine evaluates these in real-time for rule matching.
+
+message DetectionEvent {
+  // Globally unique event ID (UUID v4)
+  string event_id = 1;
+
+  // Which frame produced this detection
+  string frame_id = 2;
+
+  // What was detected
+  string label = 3;
+  string species = 4;
+  float confidence = 5;
+
+  // Bounding box (normalized coordinates)
+  float bbox_x_min = 6;
+  float bbox_y_min = 7;
+  float bbox_x_max = 8;
+  float bbox_y_max = 9;
+
+  // When this detection occurred (Unix ms)
+  int64 detected_at_ms = 10;
+
+  // Which camera/source produced the frame
+  string source_id = 11;
+
+  // Track ID for correlating across frames (same animal, same visit)
+  string track_id = 12;
+
+  // Which model produced this detection (for lineage)
+  string model_id = 13;
+}
+
+// =============================================================================
+// VISIT EVENT — emitted when a tracked visit ends (or periodically updates)
+// =============================================================================
+// A "visit" is a higher-level concept: one animal, detected across multiple
+// frames, staying in roughly the same area. The tracker in the inference
+// service groups individual detections into visits.
+//
+// Example: A cardinal lands on the feeder, stays for 2 minutes, flies away.
+// That's ~360 DetectionEvents (at 3fps) but ONE VisitEvent.
+//
+// This is the event that's most useful for analytics and alerting:
+//   - "A squirrel visited for 5 minutes" (VisitEvent)
+//   - NOT "A squirrel was detected 900 times" (DetectionEvents)
+
+message VisitEvent {
+  // Unique visit ID (matches track_id from DetectionEvents)
+  string visit_id = 1;
+
+  // What visited
+  string label = 2;
+  string species = 3;
+
+  // Highest confidence seen across all frames in this visit
+  float peak_confidence = 4;
+
+  // Visit timing
+  int64 started_at_ms = 5;
+  int64 ended_at_ms = 6;      // 0 if visit is still active
+  int64 duration_ms = 7;
+
+  // How many frames included this detection
+  int32 frame_count = 8;
+
+  // Where in the frame (average bounding box across the visit)
+  float avg_bbox_x = 9;
+  float avg_bbox_y = 10;
+
+  // Source camera
+  string source_id = 11;
+
+  // Is this visit still active or has the animal left?
+  // ACTIVE = still being tracked in current frames
+  // ENDED = no detection for N seconds, visit is finalized
+  VisitStatus status = 12;
+}
+
+// Enum for visit lifecycle. Enums in proto3 must start at 0.
+// In Go this becomes a typed int with named constants.
+// In Python this becomes an IntEnum.
+enum VisitStatus {
+  VISIT_STATUS_UNSPECIFIED = 0;   // proto3 convention: 0 = unspecified
+  VISIT_STATUS_ACTIVE = 1;        // Animal is currently being tracked
+  VISIT_STATUS_ENDED = 2;         // Animal has left, visit is finalized
+}
+
+// =============================================================================
+// ALERT EVENT — emitted by the alert engine when a rule matches
+// =============================================================================
+// Published to the "alerts" Kafka topic. The dashboard consumes these
+// and displays them in real-time via WebSocket.
+
+message AlertEvent {
+  string alert_id = 1;
+
+  // Which rule triggered this alert
+  string rule_id = 2;
+  string rule_name = 3;
+
+  // The visit that triggered it
+  string visit_id = 4;
+
+  // What was detected
+  string label = 5;
+  string species = 6;
+
+  // Alert metadata
+  int64 triggered_at_ms = 7;
+  AlertSeverity severity = 8;
+
+  // Human-readable alert message
+  // e.g., "Squirrel detected at Bird Feeder Camera!"
+  // e.g., "New species: Red-tailed Hawk (first sighting in 30 days)"
+  string message = 9;
+
+  string source_id = 10;
+}
+
+enum AlertSeverity {
+  ALERT_SEVERITY_UNSPECIFIED = 0;
+  ALERT_SEVERITY_INFO = 1;        // Interesting but not urgent
+  ALERT_SEVERITY_WARNING = 2;     // Attention-worthy (e.g., predator)
+  ALERT_SEVERITY_CRITICAL = 3;    // Immediate attention (e.g., rare species)
+}

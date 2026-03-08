@@ -1,0 +1,197 @@
+// =============================================================================
+// inference.proto — The contract between Go (capture) and Python (inference)
+// =============================================================================
+//
+// This file is the single source of truth for how the capture service
+// communicates with the inference service. From this one file, we generate:
+//   - Go structs + gRPC client code  → services/capture/gen/
+//   - Python classes + gRPC server code → services/inference/gen/
+//
+// Neither service ever manually serializes or deserializes data.
+// The generated code handles all of that.
+
+// "syntax" declares which version of the protobuf language we're using.
+// proto3 is the current version — simpler than proto2, with sane defaults.
+syntax = "proto3";
+
+// "package" is a namespace to avoid naming collisions if you ever combine
+// multiple proto files. Think of it like a Python module or Go package path.
+// The convention is: project.version (e.g., wildwatch.v1)
+package wildwatch.v1;
+
+// These "option" lines control how the generated code is organized.
+// go_package tells the Go code generator where to put the output and what
+// to name the package. This maps to: services/capture/gen/wildwatchv1
+option go_package = "github.com/yourusername/wildwatch/services/capture/gen/wildwatchv1";
+
+// =============================================================================
+// MESSAGES — these are your data structures (like structs/classes/dataclasses)
+// =============================================================================
+//
+// Each "message" becomes:
+//   - A Go struct with typed fields and marshal/unmarshal methods
+//   - A Python class with typed attributes and serialization built in
+//
+// Field numbers (= 1, = 2, etc.) are NOT values — they're wire identifiers.
+// Protobuf uses these numbers (not field names) on the wire, which is why
+// it's so compact. Once assigned, never change a field number.
+
+// FrameRequest is what Go sends to Python for each captured frame.
+message FrameRequest {
+  // Unique identifier for this frame. Useful for tracing a detection
+  // all the way back to the exact frame that triggered it.
+  // Type "string" → Go: string, Python: str
+  string frame_id = 1;
+
+  // The actual image data, JPEG-encoded.
+  // Type "bytes" → Go: []byte, Python: bytes
+  // This is why protobuf beats JSON — binary data stays binary.
+  // In JSON you'd have to base64-encode this, adding ~33% overhead.
+  bytes image_data = 2;
+
+  // Unix timestamp in milliseconds when the frame was captured.
+  // Using int64 instead of a Timestamp type for simplicity.
+  // Type "int64" → Go: int64, Python: int
+  int64 captured_at_ms = 3;
+
+  // Which source produced this frame. Lets the inference service
+  // handle multiple cameras if we ever scale to that.
+  // e.g., "pi-camera-01", "youtube-birdfeeder", "rtsp-backyard"
+  string source_id = 4;
+
+  // Original frame dimensions — useful for the inference service
+  // to understand if/how the frame was resized during capture.
+  int32 frame_width = 5;
+  int32 frame_height = 6;
+}
+
+// A single detected object within a frame (one bounding box).
+// A frame might have zero, one, or many of these.
+message Detection {
+  // What was detected: "bird", "squirrel", "cat", "person", etc.
+  // This comes from the YOLO model's class labels.
+  string label = 1;
+
+  // How confident the model is (0.0 to 1.0).
+  // We'll use this downstream for filtering — e.g., only alert
+  // on detections with confidence > 0.7
+  float confidence = 2;
+
+  // Bounding box coordinates (normalized 0.0 to 1.0).
+  // Normalized means they're relative to frame dimensions,
+  // so they work regardless of resolution.
+  //
+  //   (x_min, y_min) ────────────┐
+  //   │                           │
+  //   │      detected object      │
+  //   │                           │
+  //   └──────────────── (x_max, y_max)
+  //
+  BoundingBox bbox = 3;
+
+  // Fine-grained species classification (Phase 2).
+  // Initially this might just echo the label, but later you could
+  // add a secondary classifier: "bird" → "Northern Cardinal"
+  string species = 4;
+
+  // Track ID for correlating detections across frames.
+  // The tracker assigns this: "same bird in same spot = same track"
+  string track_id = 5;
+}
+
+// Bounding box as a sub-message. Keeping it separate makes the
+// proto cleaner and lets you reuse it if needed elsewhere.
+message BoundingBox {
+  float x_min = 1;
+  float y_min = 2;
+  float x_max = 3;
+  float y_max = 4;
+}
+
+// DetectionResponse is what Python sends back to Go for each frame.
+message DetectionResponse {
+  // Echo back the frame_id so Go can correlate response to request
+  string frame_id = 1;
+
+  // All detections found in this frame.
+  // "repeated" means "a list of" → Go: []Detection, Python: list[Detection]
+  repeated Detection detections = 2;
+
+  // How long inference took, in milliseconds.
+  // Useful for monitoring — if this creeps up, you're overloading the model.
+  int64 inference_time_ms = 3;
+
+  // The model that produced these detections (for lineage tracking).
+  // e.g., "yolov8n-640" or "yolov8s-custom-birds-v2"
+  string model_id = 4;
+}
+
+// =============================================================================
+// SERVICE — this defines the actual RPC methods (the "API endpoints")
+// =============================================================================
+//
+// A "service" in gRPC is like a REST controller, but instead of
+// HTTP verbs + URL paths, you define typed methods with typed inputs/outputs.
+//
+// There are 4 RPC patterns in gRPC:
+//
+//   1. Unary:              one request  → one response    (like REST)
+//   2. Server streaming:   one request  → stream of responses
+//   3. Client streaming:   stream of requests → one response
+//   4. Bidirectional:      stream of requests ↔ stream of responses
+//
+// We're using #4 (bidirectional streaming) for frame analysis because:
+//   - Go streams frames continuously (client streaming)
+//   - Python streams back detections for each frame (server streaming)
+//   - Both directions happen concurrently over one connection
+//   - If Python is slow, Go naturally feels backpressure and slows down
+//
+// The "stream" keyword before a type means "a stream of these" rather
+// than "exactly one of these."
+
+service InferenceService {
+  // StreamFrames: The core method.
+  // Go opens a persistent connection and sends frames as fast as it captures.
+  // Python processes each frame and streams back detection results.
+  //
+  // Bidirectional streaming (stream → stream) means:
+  //   - Go doesn't wait for a response before sending the next frame
+  //   - Python doesn't wait for the next frame before sending a response
+  //   - Both sides work at their own pace, with gRPC handling the flow control
+  //
+  // In generated Go code, this becomes:
+  //   stream, err := client.StreamFrames(ctx)
+  //   stream.Send(&FrameRequest{...})        // send a frame
+  //   response, err := stream.Recv()          // receive a detection
+  //
+  // In generated Python code, this becomes:
+  //   async def StreamFrames(self, request_iterator, context):
+  //       async for frame in request_iterator:  // receive frames
+  //           yield DetectionResponse(...)      // send back detections
+  //
+  rpc StreamFrames(stream FrameRequest) returns (stream DetectionResponse);
+
+  // GetStatus: Simple health check / stats endpoint (unary RPC).
+  // Dashboard can call this to show inference service health.
+  rpc GetStatus(StatusRequest) returns (StatusResponse);
+}
+
+// Health check messages
+message StatusRequest {}
+
+message StatusResponse {
+  // Is the model loaded and ready for inference?
+  bool model_ready = 1;
+
+  // How many frames has this worker processed since startup?
+  int64 frames_processed = 2;
+
+  // Average inference time over the last 100 frames
+  float avg_inference_ms = 3;
+
+  // Which model is currently loaded
+  string model_id = 4;
+
+  // Current GPU memory usage (if applicable), in MB
+  float gpu_memory_mb = 5;
+}
